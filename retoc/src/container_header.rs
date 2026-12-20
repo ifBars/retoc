@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Seek;
@@ -416,6 +416,33 @@ pub struct StoreEntry {
 
     pub imported_packages: Vec<FPackageId>,
     pub shader_map_hashes: Vec<FSHAHash>,
+    /// UE 5.8+ shader map hashes (`FShaderHash`, a 64-bit xxhash). Populated instead of
+    /// `shader_map_hashes` when the container uses the UE 5.8 store entry layout.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shader_map_hashes_xxh64: Vec<u64>,
+}
+
+/// Element type of `FFilePackageStoreEntry::ShaderMapHashes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShaderMapHashKind {
+    /// `FSHAHash` (20 bytes), used up to UE 5.7.
+    Sha1,
+    /// `FShaderHash` (`FXxHash64`, 8 bytes), used from UE 5.8.
+    XxHash64,
+}
+impl ShaderMapHashKind {
+    /// UE 5.8 changed the element type without bumping `EIoContainerHeaderVersion`.
+    /// The engine (`IoStoreUtilities`) and `StoreEntries::serialize` both write the entry
+    /// table followed by each entry's imported packages and shader map hashes, without
+    /// padding, so the bytes left after the table and the imports give the element size.
+    fn detect(entries: &[FFilePackageStoreEntry], entry_size: usize, buffer_len: usize) -> Self {
+        let count = |f: fn(&FFilePackageStoreEntry) -> u32| entries.iter().map(|e| f(e) as u64).sum::<u64>();
+        let hash_count = count(|e| e.shader_map_hashes.array_num);
+        let import_bytes = count(|e| e.imported_packages.array_num).checked_mul(8); // sizeof(FPackageId)
+        let hash_bytes = import_bytes.and_then(|imports| (buffer_len as u64).checked_sub(entries.len() as u64 * entry_size as u64)?.checked_sub(imports));
+        let xxh64_bytes = hash_count.checked_mul(8).filter(|&bytes| bytes != 0);
+        if xxh64_bytes.is_some() && hash_bytes == xxh64_bytes { Self::XxHash64 } else { Self::Sha1 }
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -443,6 +470,7 @@ impl StoreEntries {
         };
 
         let entries = read_array(package_ids.len(), &mut cur, |s| FFilePackageStoreEntry::deserialize(s, version))?;
+        let shader_map_hash_kind = ShaderMapHashKind::detect(&entries, entry_size, cur.get_ref().len());
 
         let entries = entries
             .into_iter()
@@ -471,13 +499,14 @@ impl StoreEntries {
 
                 if version > EIoContainerHeaderVersion::Initial {
                     let num = entry.shader_map_hashes.array_num as usize;
-                    new.shader_map_hashes = if num != 0 {
+                    if num != 0 {
                         let offset = offset + member_offset + entry.shader_map_hashes.offset_to_data_from_this as usize + 8; // offset_of(FFilePackageStoreEntry::shader_map_hashes)
                         cur.seek(SeekFrom::Start(offset as u64))?;
-                        cur.de_ctx(num)?
-                    } else {
-                        vec![]
-                    };
+                        match shader_map_hash_kind {
+                            ShaderMapHashKind::Sha1 => new.shader_map_hashes = cur.de_ctx(num)?,
+                            ShaderMapHashKind::XxHash64 => new.shader_map_hashes_xxh64 = cur.de_ctx(num)?,
+                        }
+                    }
                 }
 
                 Ok(new)
@@ -532,11 +561,20 @@ impl StoreEntries {
                 ser_entry.imported_packages.array_num = entry.imported_packages.len() as u32;
                 cur.ser_no_length(&entry.imported_packages)?;
             }
-            if version > EIoContainerHeaderVersion::Initial && !entry.shader_map_hashes.is_empty() {
-                let offset = cur.position() as usize - entry_offset - member_offset - 8;
-                ser_entry.shader_map_hashes.offset_to_data_from_this = offset as u32;
-                ser_entry.shader_map_hashes.array_num = entry.shader_map_hashes.len() as u32;
-                cur.ser_no_length(&entry.shader_map_hashes)?;
+            if version > EIoContainerHeaderVersion::Initial {
+                if !entry.shader_map_hashes.is_empty() && !entry.shader_map_hashes_xxh64.is_empty() {
+                    bail!("store entry cannot mix FSHAHash and FShaderHash shader map hashes");
+                }
+                let offset = (cur.position() as usize - entry_offset - member_offset - 8) as u32;
+                if !entry.shader_map_hashes.is_empty() {
+                    ser_entry.shader_map_hashes.offset_to_data_from_this = offset;
+                    ser_entry.shader_map_hashes.array_num = entry.shader_map_hashes.len() as u32;
+                    cur.ser_no_length(&entry.shader_map_hashes)?;
+                } else if !entry.shader_map_hashes_xxh64.is_empty() {
+                    ser_entry.shader_map_hashes.offset_to_data_from_this = offset;
+                    ser_entry.shader_map_hashes.array_num = entry.shader_map_hashes_xxh64.len() as u32;
+                    cur.ser_no_length(&entry.shader_map_hashes_xxh64)?;
+                }
             }
 
             // advance array_offset
@@ -717,5 +755,59 @@ mod test {
         let data = fs::read("tests/UE5.0/ContainerHeader_1.bin")?;
         test_rw_container_header(&data, None)?;
         Ok(())
+    }
+
+    /// Builds a header whose last store entry ends with shader map hashes, the layout that
+    /// made UE 5.8 containers read past the end of the store entry buffer.
+    fn header_with_trailing_shader_hashes(entry: StoreEntry) -> Result<Vec<u8>> {
+        let mut header = FIoContainerHeader::new(EIoContainerHeaderVersion::SoftPackageReferencesOffset, FIoContainerId(0x1234));
+        header.add_package(
+            FPackageId(1),
+            StoreEntry {
+                imported_packages: vec![FPackageId(7)],
+                ..Default::default()
+            },
+        );
+        header.add_package(FPackageId(2), StoreEntry::default());
+        header.add_package(FPackageId(3), entry);
+        let mut cur = Cursor::new(vec![]);
+        header.serialize(&mut cur)?;
+        Ok(cur.into_inner())
+    }
+
+    #[test]
+    fn test_container_header_ue5_8_shader_hashes() -> Result<()> {
+        let entry = StoreEntry {
+            imported_packages: vec![FPackageId(1), FPackageId(2)],
+            shader_map_hashes_xxh64: vec![0x0123456789abcdef, 0xfedcba9876543210],
+            ..Default::default()
+        };
+        let data = header_with_trailing_shader_hashes(entry.clone())?;
+        let header = FIoContainerHeader::deserialize(&mut Cursor::new(&data), None)?;
+        assert_eq!(header.get_store_entry(FPackageId(3)), Some(entry));
+        test_rw_container_header(&data, None)
+    }
+
+    #[test]
+    fn test_container_header_sha1_shader_hashes() -> Result<()> {
+        let entry = StoreEntry {
+            imported_packages: vec![FPackageId(1)],
+            shader_map_hashes: vec![FSHAHash([1; 20]), FSHAHash([2; 20])],
+            ..Default::default()
+        };
+        let data = header_with_trailing_shader_hashes(entry.clone())?;
+        let header = FIoContainerHeader::deserialize(&mut Cursor::new(&data), None)?;
+        assert_eq!(header.get_store_entry(FPackageId(3)), Some(entry));
+        test_rw_container_header(&data, None)
+    }
+
+    #[test]
+    fn test_container_header_rejects_mixed_shader_hashes() {
+        let entry = StoreEntry {
+            shader_map_hashes: vec![FSHAHash([1; 20])],
+            shader_map_hashes_xxh64: vec![1],
+            ..Default::default()
+        };
+        assert!(header_with_trailing_shader_hashes(entry).is_err());
     }
 }
